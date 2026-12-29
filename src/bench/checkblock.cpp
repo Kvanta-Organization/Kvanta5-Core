@@ -8,6 +8,7 @@
 #include <chainparams.h>
 #include <common/args.h>
 #include <consensus/validation.h>
+#include <consensus/params.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <serialize.h>
@@ -48,6 +49,8 @@ static void DeserializeAndCheckBlockTest(benchmark::Bench& bench)
 
     ArgsManager bench_args;
     const auto chainParams = CreateChainParams(bench_args, ChainType::MAIN);
+    auto historical_consensus = chainParams->GetConsensus();
+    historical_consensus.nRandomXActivationHeight = 0;
 
     bench.unit("block").run([&] {
         CBlock block; // Note that CBlock caches its checked state, so we need to recreate it here
@@ -56,7 +59,7 @@ static void DeserializeAndCheckBlockTest(benchmark::Bench& bench)
         assert(rewound);
 
         BlockValidationState validationState;
-        bool checked = CheckBlock(block, validationState, chainParams->GetConsensus());
+        bool checked = CheckBlock(block, validationState, historical_consensus);
         assert(checked);
     });
 }

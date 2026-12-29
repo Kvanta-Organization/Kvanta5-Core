@@ -31,6 +31,7 @@
 #include <policy/fees.h>
 #include <policy/policy.h>
 #include <policy/settings.h>
+#include <pow.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <random.h>
@@ -51,6 +52,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <future>
 #include <memory>
 #include <optional>
@@ -804,7 +806,7 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_headers_presync_mutex, g_msgproc_mutex);
     /** Various helpers for headers processing, invoked by ProcessHeadersMessage() */
     /** Return true if headers are continuous and have valid proof-of-work (DoS points assigned on failure) */
-    bool CheckHeadersPoW(const std::vector<CBlockHeader>& headers, const Consensus::Params& consensusParams, Peer& peer);
+    bool CheckHeadersSanity(const std::vector<CBlockHeader>& headers, const Consensus::Params& consensusParams, Peer& peer);
     /** Calculate an anti-DoS work threshold for headers chains */
     arith_uint256 GetAntiDoSWorkThreshold();
     /** Deal with state tracking and headers sync for peers that send
@@ -2471,7 +2473,7 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
     } else {
         // Send block from disk
         std::shared_ptr<CBlock> pblockRead = std::make_shared<CBlock>();
-        if (!m_chainman.m_blockman.ReadBlock(*pblockRead, block_pos)) {
+        if (!m_chainman.m_blockman.ReadBlock(*pblockRead, *pindex)) {
             if (WITH_LOCK(m_chainman.GetMutex(), return m_chainman.m_blockman.IsBlockPruned(*pindex))) {
                 LogDebug(BCLog::NET, "Block was pruned before it could be read, %s\n", pfrom.DisconnectMsg(fLogIPs));
             } else {
@@ -2656,19 +2658,60 @@ void PeerManagerImpl::SendBlockTransactions(CNode& pfrom, Peer& peer, const CBlo
     MakeAndPushMessage(pfrom, NetMsgType::BLOCKTXN, resp);
 }
 
-bool PeerManagerImpl::CheckHeadersPoW(const std::vector<CBlockHeader>& headers, const Consensus::Params& consensusParams, Peer& peer)
+bool PeerManagerImpl::CheckHeadersSanity(
+    const std::vector<CBlockHeader>& headers,
+    const Consensus::Params& consensusParams,
+    Peer& peer
+)
 {
-    // Do these headers have proof-of-work matching what's claimed?
-    if (!HasValidProofOfWork(headers, consensusParams)) {
-        Misbehaving(peer, "header with invalid proof of work");
-        return false;
-    }
-
-    // Are these headers connected to each other?
     if (!CheckHeadersAreContinuous(headers)) {
         Misbehaving(peer, "non-continuous headers sequence");
         return false;
     }
+
+    if (consensusParams.nRandomXActivationHeight <= 0) {
+
+        // SHA256d-only networks retain the original
+        // context-independent proof-of-work verification.
+        if (!HasValidProofOfWork(headers, consensusParams)) {
+            Misbehaving(
+                peer,
+                "header with invalid proof of work"
+            );
+
+            return false;
+        }
+
+    } else {
+
+        // Without ancestry, the correct PoW algorithm
+        // and seed cannot yet be determined.
+        //
+        // Reject impossible target encodings immediately.
+        for (const CBlockHeader& header : headers) {
+            const bool validLegacyTarget =
+                DeriveTarget(
+                    header.nBits,
+                    consensusParams.powLimit
+                ).has_value();
+
+            const bool validRandomXTarget =
+                DeriveTarget(
+                    header.nBits,
+                    consensusParams.randomxPowLimit
+                ).has_value();
+
+            if (!validLegacyTarget && !validRandomXTarget) {
+                Misbehaving(
+                    peer,
+                    "header with invalid proof-of-work target"
+                );
+
+                return false;
+            }
+        }
+    }
+
     return true;
 }
 
@@ -2710,15 +2753,19 @@ void PeerManagerImpl::HandleUnconnectingHeaders(CNode& pfrom, Peer& peer,
     WITH_LOCK(cs_main, UpdateBlockAvailability(pfrom.GetId(), headers.back().GetHash()));
 }
 
-bool PeerManagerImpl::CheckHeadersAreContinuous(const std::vector<CBlockHeader>& headers) const
+bool PeerManagerImpl::CheckHeadersAreContinuous(
+    const std::vector<CBlockHeader>& headers
+) const
 {
-    uint256 hashLastBlock;
-    for (const CBlockHeader& header : headers) {
-        if (!hashLastBlock.IsNull() && header.hashPrevBlock != hashLastBlock) {
+    for (size_t i = 1; i < headers.size(); ++i) {
+        if (
+            headers[i].hashPrevBlock !=
+            headers[i - 1].GetHash()
+        ) {
             return false;
         }
-        hashLastBlock = header.GetHash();
     }
+
     return true;
 }
 
@@ -3020,15 +3067,14 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
         return;
     }
 
-    // Before we do any processing, make sure these pass basic sanity checks.
-    // We'll rely on headers having valid proof-of-work further down, as an
-    // anti-DoS criteria (note: this check is required before passing any
-    // headers into HeadersSyncState).
-    if (!CheckHeadersPoW(headers, m_chainparams.GetConsensus(), peer)) {
-        // Misbehaving() calls are handled within CheckHeadersPoW(), so we can
-        // just return. (Note that even if a header is announced via compact
-        // block, the header itself should be valid, so this type of error can
-        // always be punished.)
+    // Perform preliminary header sanity checks.
+    // RandomX proof-of-work verification requires ancestry
+    // and is performed after resolving the branch context.
+    if (!CheckHeadersSanity(
+            headers,
+            m_chainparams.GetConsensus(),
+            peer
+        )) {
         return;
     }
 
@@ -3098,19 +3144,50 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
     // If our peer has NetPermissionFlags::NoBan privileges, then bypass our
     // anti-DoS logic (this saves bandwidth when we connect to a trusted peer
     // on startup).
-    if (pfrom.HasPermission(NetPermissionFlags::NoBan)) {
-        already_validated_work = true;
-    }
+    // NoBan peers may bypass the minimum-chainwork anti-DoS
+    // threshold, but never proof-of-work verification.
+    if (
+        !already_validated_work &&
+        !pfrom.HasPermission(NetPermissionFlags::NoBan) &&
+        TryLowWorkHeadersSync(
+            peer,
+            pfrom,
+            chain_start_header,
+            headers
+         )
+      ) {
+          Assume(headers.empty());
+          return;
+       }
 
-    // At this point, the headers connect to something in our block index.
-    // Do anti-DoS checks to determine if we should process or store for later
-    // processing.
-    if (!already_validated_work && TryLowWorkHeadersSync(peer, pfrom,
-                chain_start_header, headers)) {
-        // If we successfully started a low-work headers sync, then there
-        // should be no headers to process any further.
-        Assume(headers.empty());
-        return;
+     // Low-work synchronization independently verifies PoW.
+     // For direct batches on RandomX-capable networks,
+     // verify the entire batch before block-index admission.
+     if (
+         !already_validated_work &&
+         m_chainparams.GetConsensus().nRandomXActivationHeight > 0
+     ) {
+        try {
+            if (!HasValidProofOfWork(
+                    headers,
+                    m_chainparams.GetConsensus(),
+                    chain_start_header
+                )) {
+                Misbehaving(
+                    peer,
+                    "header with invalid contextual proof of work"
+                );
+
+                return;
+            }
+        } catch (const std::exception& e) {
+            LogError(
+               "Header proof-of-work verification failed: %s\n",
+               e.what()
+            );
+
+            return;
+          }
     }
 
     // At this point, we have a set of headers with sufficient work on them
@@ -3122,12 +3199,30 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
 
     // Now process all the headers.
     BlockValidationState state;
-    if (!m_chainman.ProcessNewBlockHeaders(headers, /*min_pow_checked=*/true, state, &pindexLast)) {
+
+    if (!m_chainman.ProcessNewBlockHeaders(
+            headers,
+            /*min_pow_checked=*/true,
+            state,
+            &pindexLast
+        )) {
         if (state.IsInvalid()) {
-            MaybePunishNodeForBlock(pfrom.GetId(), state, via_compact_block, "invalid header received");
-            return;
+            MaybePunishNodeForBlock(
+                pfrom.GetId(),
+                state,
+                via_compact_block,
+                "invalid header received"
+            );
+        } else {
+           LogError(
+              "Header processing failed: %s\n",
+              state.ToString()
+           );
         }
+
+        return;
     }
+
     assert(pindexLast);
 
     // Consider fetching more headers if we are not using our headers-sync mechanism.
@@ -4269,10 +4364,11 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
 
         FlatFilePos block_pos{};
+        const CBlockIndex* pindex = nullptr;
         {
             LOCK(cs_main);
 
-            const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(req.blockhash);
+            pindex = m_chainman.m_blockman.LookupBlockIndex(req.blockhash);
             if (!pindex || !(pindex->nStatus & BLOCK_HAVE_DATA)) {
                 LogDebug(BCLog::NET, "Peer %d sent us a getblocktxn for a block we don't have\n", pfrom.GetId());
                 return;
@@ -4285,7 +4381,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
         if (!block_pos.IsNull()) {
             CBlock block;
-            const bool ret{m_chainman.m_blockman.ReadBlock(block, block_pos)};
+            const bool ret{m_chainman.m_blockman.ReadBlock(block, *pindex)};
             // If height is above MAX_BLOCKTXN_DEPTH then this block cannot get
             // pruned after we release cs_main above, so this read should never fail.
             assert(ret);

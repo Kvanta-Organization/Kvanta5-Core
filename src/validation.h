@@ -381,7 +381,15 @@ public:
 /** Functions for validating blocks and updating the block tree */
 
 /** Context-independent validity checks */
-bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true, bool fCheckMerkleRoot = true);
+/** Block validity checks, including contextual PoW when requested. */
+bool CheckBlock(
+    const CBlock& block,
+    BlockValidationState& state,
+    const Consensus::Params& consensusParams,
+    bool fCheckPOW = true,
+    bool fCheckMerkleRoot = true,
+    const CBlockIndex* pindexPrev = nullptr
+);
 
 /** Check a block is completely valid from start to finish (only works on top of our current best block) */
 bool TestBlockValidity(BlockValidationState& state,
@@ -393,7 +401,12 @@ bool TestBlockValidity(BlockValidationState& state,
                        bool fCheckMerkleRoot = true) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /** Check with the proof of work on each blockheader matches the value in nBits */
-bool HasValidProofOfWork(const std::vector<CBlockHeader>& headers, const Consensus::Params& consensusParams);
+/** Verify claimed header PoW using the supplied branch context. */
+bool HasValidProofOfWork(
+    const std::vector<CBlockHeader>& headers,
+    const Consensus::Params& consensusParams,
+    const CBlockIndex* chain_start = nullptr
+);
 
 /** Check if a block has been mutated (with respect to its merkle root and witness commitments). */
 bool IsBlockMutated(const CBlock& block, bool check_witness_root);

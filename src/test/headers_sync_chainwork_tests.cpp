@@ -6,6 +6,7 @@
 #include <chain.h>
 #include <chainparams.h>
 #include <consensus/params.h>
+#include <crypto/randomx_pow.h>
 #include <headerssync.h>
 #include <pow.h>
 #include <test/util/setup_common.h>
@@ -142,6 +143,76 @@ BOOST_AUTO_TEST_CASE(headers_sync_state)
     // Nevertheless, no validation errors should have been detected with the
     // chain:
     BOOST_CHECK(result.success);
+}
+
+BOOST_AUTO_TEST_CASE(randomx_fork_presync_and_redownload)
+{
+    auto params = Params().GetConsensus();
+    params.nASERTActivationHeight = 2;
+    params.nRandomXActivationHeight = 2;
+    params.randomxPowLimit = uint256{"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+    params.nRandomXInitialBits = 0x207fffff;
+    params.fPowNoRetargeting = false;
+
+    CBlockIndex* genesis = WITH_LOCK(cs_main, return m_node.chainman->m_blockman.LookupBlockIndex(Params().GenesisBlock().GetHash()));
+    BOOST_REQUIRE(genesis != nullptr);
+    const uint256 seed = genesis->GetBlockHash();
+
+    std::vector<CBlockHeader> headers;
+    std::vector<std::unique_ptr<CBlockIndex>> indices;
+    std::vector<uint256> hashes;
+    hashes.reserve(3);
+    CBlockIndex* parent = genesis;
+    arith_uint256 work = genesis->nChainWork;
+    for (int height = 1; height <= 3; ++height) {
+        CBlockHeader header;
+        header.nVersion = genesis->nVersion;
+        header.hashPrevBlock = parent->GetBlockHash();
+        header.hashMerkleRoot = uint256{static_cast<uint8_t>(height)};
+        header.nTime = parent->nTime + 60;
+        header.nBits = GetNextWorkRequired(parent, &header, params);
+        for (int tries = 0; tries < 1024 && !CheckProofOfWorkAtHeight(header, height, seed, params); ++tries) {
+            ++header.nNonce;
+        }
+        BOOST_REQUIRE(CheckProofOfWorkAtHeight(header, height, seed, params));
+        BOOST_CHECK(CheckBlockProofOfWork(header, parent, params));
+        headers.push_back(header);
+        hashes.push_back(header.GetHash());
+        auto index = std::make_unique<CBlockIndex>(header);
+        index->nHeight = height;
+        index->pprev = parent;
+        index->phashBlock = &hashes.back();
+        index->BuildSkip();
+        work += GetBlockProof(*index);
+        parent = index.get();
+        indices.push_back(std::move(index));
+    }
+
+    BOOST_CHECK(HasValidProofOfWork(headers, params, genesis));
+    HeadersSyncState sync(0, params, genesis, work);
+    auto result = sync.ProcessNextHeaders(headers, true);
+    BOOST_REQUIRE(result.success);
+    BOOST_CHECK(sync.GetState() == HeadersSyncState::State::REDOWNLOAD);
+    result = sync.ProcessNextHeaders(headers, true);
+    BOOST_REQUIRE(result.success);
+    BOOST_CHECK_EQUAL(result.pow_validated_headers.size(), headers.size());
+
+    // Construct a SHA-valid but RandomX-invalid activation header.
+    auto bad = headers[1];
+    bool found = false;
+    for (int tries = 0; tries < 1024; ++tries, ++bad.nNonce) {
+        if (CheckProofOfWork(bad.GetHash(), bad.nBits, params) &&
+            !CheckProofOfWorkAtHeight(bad, 2, seed, params)) {
+            found = true;
+            break;
+        }
+    }
+    BOOST_REQUIRE(found);
+    const std::vector<CBlockHeader> invalid_headers{headers[0], bad};
+    BOOST_CHECK(!HasValidProofOfWork(invalid_headers, params, genesis));
+    HeadersSyncState bad_sync(0, params, genesis, work);
+    BOOST_CHECK(!bad_sync.ProcessNextHeaders(invalid_headers, true).success);
+    BOOST_CHECK(bad_sync.GetState() == HeadersSyncState::State::FINAL);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

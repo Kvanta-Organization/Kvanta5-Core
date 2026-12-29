@@ -17,6 +17,7 @@ include_directories(${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
 # not overridden.
 include(../cmake/crc32c.cmake)
 include(../cmake/rocksdb.cmake)
+include(../cmake/randomx.cmake)
 include(../cmake/minisketch.cmake)
 add_subdirectory(univalue)
 #=============================
@@ -186,6 +187,8 @@ target_link_libraries(kvanta5_common
     core_interface
     kvanta5_consensus
     kvanta5_mldsa87
+    kvanta5_randomx
+    kvanta5_randomx_pow
     kvanta5_util
     univalue
     secp256k1

@@ -11,6 +11,8 @@
 #include <util/time.h>
 #include <util/vector.h>
 
+#include <exception>
+#include <limits>
 #include <algorithm>
 #include <memory>
 #include <vector>
@@ -118,7 +120,45 @@ void HeadersSyncState::ResetDgwHistory(
 {
     history.clear();
 
+    history.last_hash =
+        m_chain_start->GetBlockHash();
+
+    // Recover both possible seed epochs from the actual
+    // indexed ancestry of this synchronization branch.
+    if (m_consensus_params.nRandomXActivationHeight > 0) {
+        history.seeds.Reset(m_chain_start);
+    }
+
+    const auto anchorHeight = GetASERTAnchorHeight(
+        static_cast<int64_t>(m_chain_start->nHeight) + 1,
+        m_consensus_params
+    );
+
+    // Recover the fixed ASERT reference block.
+    if (
+        anchorHeight.has_value() &&
+        m_chain_start->nHeight >= *anchorHeight
+    ) {
+        const CBlockIndex* anchor =
+            m_chain_start->GetAncestor(*anchorHeight);
+
+        if (
+            anchor != nullptr &&
+            (*anchorHeight == 0 || anchor->pprev != nullptr)
+        ) {
+            history.anchor.height = anchor->nHeight;
+            history.anchor.nBits = anchor->nBits;
+
+            history.anchor.parentTime =
+                anchor->pprev != nullptr
+                    ? anchor->pprev->GetBlockTime()
+                    : anchor->GetBlockTime();
+        }
+    }
+
+    // Preserve the original DGW/MTP rolling history.
     std::vector<const CBlockIndex*> ancestors;
+
     ancestors.reserve(DGW_HISTORY_SIZE);
 
     const CBlockIndex* pindex = m_chain_start;
@@ -142,12 +182,13 @@ void HeadersSyncState::ResetDgwHistory(
         );
 
         index->nHeight = ancestor->nHeight;
-        index->pprev =
-            history.empty()
-                ? nullptr
-                : history.back().get();
 
-        history.push_back(
+        index->pprev =
+            history.blocks.empty()
+                ? nullptr
+                : history.blocks.back().get();
+
+        history.blocks.push_back(
             std::move(index)
         );
     }
@@ -160,11 +201,16 @@ bool HeadersSyncState::ValidateDgwHeader(
     const char* phase
 ) const
 {
-    if (history.empty()) {
+    if (
+        history.blocks.empty() ||
+        next_height < 0 ||
+        next_height > std::numeric_limits<int>::max()
+    ) {
         LogDebug(
             BCLog::NET,
             "Initial headers sync aborted with peer=%d: "
-            "missing DGW history at height=%i (%s phase)\n",
+            "missing or invalid difficulty history "
+            "at height=%i (%s phase)\n",
             m_id,
             next_height,
             phase
@@ -174,14 +220,33 @@ bool HeadersSyncState::ValidateDgwHeader(
     }
 
     const CBlockIndex* const previous{
-        history.back().get()
+        history.blocks.back().get()
     };
 
-    if (previous->nHeight + 1 != next_height) {
+    if (
+        static_cast<int64_t>(previous->nHeight) + 1
+        != next_height
+    ) {
         LogDebug(
             BCLog::NET,
             "Initial headers sync aborted with peer=%d: "
-            "inconsistent DGW history at height=%i (%s phase)\n",
+            "inconsistent difficulty history at height=%i "
+            "(%s phase)\n",
+            m_id,
+            next_height,
+            phase
+        );
+
+        return false;
+    }
+
+    // Check branch continuity independently of the caller.
+    if (header.hashPrevBlock != history.last_hash) {
+        LogDebug(
+            BCLog::NET,
+            "Initial headers sync aborted with peer=%d: "
+            "non-continuous header at height=%i "
+            "(%s phase)\n",
             m_id,
             next_height,
             phase
@@ -213,25 +278,183 @@ bool HeadersSyncState::ValidateDgwHeader(
         return false;
     }
 
-    const uint32_t expected_nbits{
-        GetNextWorkRequired(
+    const auto anchorHeight = GetASERTAnchorHeight(
+        next_height,
+        m_consensus_params
+    );
+
+    const bool asertActive =
+        anchorHeight.has_value();
+
+    const bool randomxActive =
+        IsRandomXEnabled(
+            next_height,
+            m_consensus_params
+        );
+
+    const bool randomxFork =
+        randomxActive &&
+        next_height ==
+            m_consensus_params.nRandomXActivationHeight;
+
+    uint32_t expected_nbits;
+
+    if (randomxFork) {
+
+        // Deterministic difficulty reset at activation.
+        expected_nbits = GetNextWorkRequired(
             previous,
             &header,
             m_consensus_params
-        )
-    };
+        );
 
+    } else if (asertActive) {
+
+        if (
+            !history.anchor.IsValid() ||
+            history.anchor.height != *anchorHeight
+        ) {
+            LogDebug(
+                BCLog::NET,
+                "Initial headers sync aborted with peer=%d: "
+                "missing or inconsistent ASERT anchor "
+                "at height=%i (%s phase)\n",
+                m_id,
+                next_height,
+                phase
+            );
+
+            return false;
+        }
+
+        const uint256& powLimit =
+            GetPowLimitForHeight(
+                next_height,
+                m_consensus_params
+            );
+
+        const auto refTarget = DeriveTarget(
+            history.anchor.nBits,
+            powLimit
+        );
+
+        if (!refTarget.has_value()) {
+            LogDebug(
+                BCLog::NET,
+                "Initial headers sync aborted with peer=%d: "
+                "invalid ASERT reference target "
+                "at height=%i (%s phase)\n",
+                m_id,
+                next_height,
+                phase
+            );
+
+            return false;
+        }
+
+        const arith_uint256 bnPowLimit =
+            UintToArith256(powLimit);
+
+        const int64_t nTimeDiff =
+            previous->GetBlockTime() -
+            history.anchor.parentTime;
+
+        const int64_t nHeightDiff =
+            static_cast<int64_t>(previous->nHeight) -
+            history.anchor.height;
+
+        if (nHeightDiff < 0) {
+            return false;
+        }
+
+        expected_nbits = CalculateASERT(
+            *refTarget,
+            nTimeDiff,
+            nHeightDiff,
+            bnPowLimit
+        ).GetCompact();
+
+    } else {
+
+        expected_nbits = GetNextWorkRequired(
+            previous,
+            &header,
+            m_consensus_params
+        );
+    }
+
+    // Reject invalid difficulty before expensive RandomX hashing.
     if (header.nBits != expected_nbits) {
         LogDebug(
             BCLog::NET,
             "Initial headers sync aborted with peer=%d: "
-            "invalid DGW target at height=%i, "
+            "invalid %s target at height=%i, "
             "expected=%08x received=%08x (%s phase)\n",
             m_id,
+            randomxFork ? "RandomX activation" :
+                (asertActive ? "ASERT" : "DGW"),
             next_height,
             expected_nbits,
             header.nBits,
             phase
+        );
+
+        return false;
+    }
+
+    uint256 seed;
+
+    if (randomxActive) {
+        const auto expectedSeed =
+            history.seeds.GetSeed(
+                static_cast<int>(next_height)
+            );
+
+        if (!expectedSeed.has_value()) {
+            LogDebug(
+                BCLog::NET,
+                "Initial headers sync aborted with peer=%d: "
+                "missing RandomX seed at height=%i "
+                "(%s phase)\n",
+                m_id,
+                next_height,
+                phase
+            );
+
+            return false;
+        }
+
+        seed = *expectedSeed;
+    }
+
+    // Mandatory proof-of-work verification before the
+    // caller is permitted to accumulate chainwork.
+    try {
+        if (!CheckProofOfWorkAtHeight(
+                header,
+                next_height,
+                seed,
+                m_consensus_params
+            )) {
+            LogDebug(
+                BCLog::NET,
+                "Initial headers sync aborted with peer=%d: "
+                "invalid %s proof of work at height=%i "
+                "(%s phase)\n",
+                m_id,
+                randomxActive ? "RandomX V2" : "SHA256d",
+                next_height,
+                phase
+            );
+
+            return false;
+        }
+    } catch (const std::exception& e) {
+        LogError(
+            "Headers synchronization proof-of-work "
+            "verification failed at height=%i: %s\n",
+            next_height,
+            e.what()
         );
 
         return false;
@@ -250,27 +473,62 @@ void HeadersSyncState::AppendDgwHeader(
         std::make_unique<CBlockIndex>(header)
     };
 
-    index->nHeight = height;
-    index->pprev =
-        history.empty()
-            ? nullptr
-            : history.back().get();
+    index->nHeight = static_cast<int>(height);
 
-    history.push_back(
+    index->pprev =
+        history.blocks.empty()
+            ? nullptr
+            : history.blocks.back().get();
+
+    const auto anchorHeight = GetASERTAnchorHeight(
+        height + 1,
+        m_consensus_params
+    );
+
+    // Capture the fixed ASERT reference block before
+    // it leaves the rolling difficulty history.
+    if (
+        anchorHeight.has_value() &&
+        height == *anchorHeight
+    ) {
+        if (index->pprev != nullptr || height == 0) {
+            history.anchor.height = index->nHeight;
+            history.anchor.nBits = index->nBits;
+
+            history.anchor.parentTime =
+                index->pprev != nullptr
+                    ? index->pprev->GetBlockTime()
+                    : index->GetBlockTime();
+        }
+    }
+
+    const uint256 blockHash = header.GetHash();
+
+    // Capture seed epoch blocks even before RandomX
+    // activation, since the first RandomX block may use
+    // a seed originating in the SHA256d era.
+    if (m_consensus_params.nRandomXActivationHeight > 0) {
+        history.seeds.Append(
+            static_cast<int>(height),
+            blockHash
+        );
+    }
+
+    history.last_hash = blockHash;
+
+    history.blocks.push_back(
         std::move(index)
     );
 
     while (
-        history.size() >
+        history.blocks.size() >
         DGW_HISTORY_SIZE
     ) {
-        history.pop_front();
+        history.blocks.pop_front();
     }
 
-    // The oldest retained index is never required to walk farther backward
-    // than the retained 34-index window.
-    if (!history.empty()) {
-        history.front()->pprev = nullptr;
+    if (!history.blocks.empty()) {
+        history.blocks.front()->pprev = nullptr;
     }
 }
 

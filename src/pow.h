@@ -15,6 +15,8 @@
 #include <consensus/params.h>
 
 #include <stdint.h>
+#include <optional>
+#include <uint256.h>
 
 class CBlockHeader;
 class CBlockIndex;
@@ -35,7 +37,7 @@ std::optional<arith_uint256> DeriveTarget(unsigned int nBits, const uint256 pow_
 unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHeader *pblock, const Consensus::Params&);
 unsigned int CalculateNextWorkRequired(const CBlockIndex* pindexLast, int64_t nFirstBlockTime, const Consensus::Params&);
 
-/** Check whether a block hash satisfies the proof-of-work requirement specified by nBits */
+/** Check a historical SHA256d hash against the legacy target limit. For headers with ancestry use CheckBlockProofOfWork. */
 bool CheckProofOfWork(uint256 hash, unsigned int nBits, const Consensus::Params&);
 bool CheckProofOfWorkImpl(uint256 hash, unsigned int nBits, const Consensus::Params&);
 
@@ -52,5 +54,76 @@ bool CheckProofOfWorkImpl(uint256 hash, unsigned int nBits, const Consensus::Par
  * such as regtest/testnet.
  */
 bool PermittedDifficultyTransition(const Consensus::Params& params, int64_t height, uint32_t old_nbits, uint32_t new_nbits);
+
+arith_uint256 CalculateASERT(
+    const arith_uint256& refTarget,
+    int64_t nTimeDiff,
+    int64_t nHeightDiff,
+    const arith_uint256& bnPowLimit
+);
+
+bool IsRandomXEnabled(
+    int64_t height,
+    const Consensus::Params& params
+);
+
+const uint256& GetPowLimitForHeight(
+    int64_t height,
+    const Consensus::Params& params
+);
+
+std::optional<int> GetASERTAnchorHeight(
+    int64_t height,
+    const Consensus::Params& params
+);
+
+inline constexpr int RANDOMX_SEED_EPOCH{2048};
+inline constexpr int RANDOMX_SEED_LAG{64};
+
+int GetRandomXSeedHeight(int height);
+
+uint256 GetRandomXSeed(
+    const CBlockIndex* pindexPrev
+);
+
+/**
+ * Bounded RandomX seed history for header chains that have
+ * not yet been inserted into the global block index.
+ */
+class RandomXSeedHistory
+{
+private:
+    struct SeedBlock
+    {
+        int height{-1};
+        uint256 hash{};
+    };
+
+    SeedBlock m_previous;
+    SeedBlock m_latest;
+
+public:
+    void Reset(const CBlockIndex* chain_start);
+
+    void Append(
+        int height,
+        const uint256& block_hash
+    );
+
+    std::optional<uint256> GetSeed(int height) const;
+};
+
+bool CheckProofOfWorkAtHeight(
+    const CBlockHeader& header,
+    int64_t height,
+    const uint256& seed,
+    const Consensus::Params& params
+);
+
+bool CheckBlockProofOfWork(
+    const CBlockHeader& header,
+    const CBlockIndex* pindexPrev,
+    const Consensus::Params& params
+);
 
 #endif // KVANTA5_POW_H

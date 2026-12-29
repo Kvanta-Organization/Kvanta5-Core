@@ -207,7 +207,24 @@ ReadStatus PartiallyDownloadedBlock::FillBlock(CBlock& block, const std::vector<
         return READ_STATUS_INVALID;
 
     BlockValidationState state;
-    CheckBlockFn check_block = m_check_block_mock ? m_check_block_mock : CheckBlock;
+    CheckBlockFn check_block = m_check_block_mock
+    ? m_check_block_mock
+    : CheckBlockFn{
+        [](const CBlock& block,
+           BlockValidationState& state,
+           const Consensus::Params& consensus,
+           bool check_pow,
+           bool check_merkle_root) {
+            return CheckBlock(
+                block,
+                state,
+                consensus,
+                check_pow,
+                check_merkle_root,
+                nullptr
+            );
+        }
+    };
     if (!check_block(block, state, Params().GetConsensus(), /*fCheckPoW=*/true, /*fCheckMerkleRoot=*/true)) {
         // TODO: We really want to just check merkle tree manually here,
         // but that is expensive, and CheckBlock caches a block's

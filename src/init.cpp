@@ -772,8 +772,18 @@ void InitParameterInteraction(ArgsManager& args)
         if (args.SoftSetBoolArg("-whitelistrelay", false))
             LogInfo("parameter interaction: -blocksonly=1 -> setting -whitelistrelay=0\n");
         // Reduce default mempool size in blocksonly mode to avoid unexpected resource usage
-        if (args.SoftSetArg("-maxmempool", ToString(DEFAULT_BLOCKSONLY_MAX_MEMPOOL_SIZE_MB)))
+        if (args.SoftSetArg("-maxmempool", ToString(DEFAULT_BLOCKSONLY_MAX_MEMPOOL_SIZE_MB))) {
             LogInfo("parameter interaction: -blocksonly=1 -> setting -maxmempool=%d\n", DEFAULT_BLOCKSONLY_MAX_MEMPOOL_SIZE_MB);
+
+            // Preserve the low-memory blocks-only defaults while
+            // satisfying the mempool's 40x descendant-size requirement.
+            constexpr unsigned int package_limit_kvb{
+                DEFAULT_BLOCKSONLY_MAX_MEMPOOL_SIZE_MB * 1000 / 40
+            };
+
+            args.SoftSetArg("-limitancestorsize", ToString(package_limit_kvb));
+            args.SoftSetArg("-limitdescendantsize", ToString(package_limit_kvb));
+        }
     }
 
     // Forcing relay from whitelisted hosts implies we will accept relays from them in the first place.

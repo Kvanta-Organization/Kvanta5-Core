@@ -109,6 +109,17 @@ struct Params {
     BIP9Deployment vDeployments[MAX_VERSION_BITS_DEPLOYMENTS];
     
     /** Proof of work parameters */
+    
+    // First block governed by ASERT.
+    // Zero disables ASERT.
+    int nASERTActivationHeight{0};
+    // First block governed exclusively by RandomX v2.
+    // Zero disables RandomX activation.
+    int nRandomXActivationHeight{0};
+    
+    uint256 randomxPowLimit{};
+    uint32_t nRandomXInitialBits{0};
+    
     uint256 powLimit;
     bool fPowAllowMinDifficultyBlocks;
     /**

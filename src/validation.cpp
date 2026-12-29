@@ -71,6 +71,8 @@
 #include <cassert>
 #include <chrono>
 #include <deque>
+#include <exception>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -2893,7 +2895,14 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     // is enforced in ContextualCheckBlockHeader(); we wouldn't want to
     // re-enforce that rule here (at least until we make it impossible for
     // the clock to go backward).
-    if (!CheckBlock(block, state, params.GetConsensus(), !fJustCheck, !fJustCheck)) {
+    if (!CheckBlock(
+        block,
+        state,
+        params.GetConsensus(),
+        !fJustCheck,
+        !fJustCheck,
+        pindex->pprev
+    )) {
         if (state.GetResult() == BlockValidationResult::BLOCK_MUTATED) {
             // We don't write down blocks to disk if they may have been
             // corrupted, so this should be impossible unless we're having hardware
@@ -4404,11 +4413,68 @@ void ChainstateManager::ReceivedBlockTransactions(const CBlock& block, CBlockInd
     }
 }
 
-static bool CheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true)
+static bool CheckBlockHeader(
+    const CBlockHeader& block,
+    BlockValidationState& state,
+    const Consensus::Params& consensusParams,
+    const CBlockIndex* pindexPrev,
+    bool fCheckPOW = true
+)
 {
-    // Check proof of work matches claimed amount
-    if (fCheckPOW && !CheckProofOfWork(block.GetHash(), block.nBits, consensusParams))
-        return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "proof of work failed");
+    if (!fCheckPOW) {
+        return true;
+    }
+
+    const uint256 hash = block.GetHash();
+
+    const bool isGenesis =
+        hash == consensusParams.hashGenesisBlock;
+
+    // Networks with a scheduled RandomX activation require
+    // contextual proof-of-work verification, except for genesis.
+    if (
+        pindexPrev == nullptr &&
+        !isGenesis &&
+        consensusParams.nRandomXActivationHeight > 0
+    ) {
+        return state.Invalid(
+            BlockValidationResult::BLOCK_MISSING_PREV,
+            "prev-blk-not-found",
+            "contextual proof of work requires previous block"
+        );
+    }
+
+    try {
+        const bool valid =
+            pindexPrev != nullptr || isGenesis
+                ? CheckBlockProofOfWork(
+                    block,
+                    pindexPrev,
+                    consensusParams
+                )
+                : CheckProofOfWork(
+                    hash,
+                    block.nBits,
+                    consensusParams
+                );
+
+        if (!valid) {
+            return state.Invalid(
+                BlockValidationResult::BLOCK_INVALID_HEADER,
+                "high-hash",
+                "proof of work failed"
+            );
+        }
+    } catch (const std::exception& e) {
+        // A local RandomX initialization or execution failure
+        // must not mark a remote block as consensus-invalid.
+        return state.Error(
+            strprintf(
+                "Proof-of-work verification failed: %s",
+                e.what()
+            )
+        );
+    }
 
     return true;
 }
@@ -4494,79 +4560,176 @@ static bool CheckWitnessMalleation(const CBlock& block, bool expect_witness_comm
     return true;
 }
 
-bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW, bool fCheckMerkleRoot)
+bool CheckBlock(
+    const CBlock& block,
+    BlockValidationState& state,
+    const Consensus::Params& consensusParams,
+    bool fCheckPOW,
+    bool fCheckMerkleRoot,
+    const CBlockIndex* pindexPrev
+)
 {
-    // These are checks that are independent of context.
+    // Verify that the supplied context matches the header
+    // before consulting the cached validation result.
+    if (fCheckPOW) {
+        if (
+            pindexPrev != nullptr &&
+            block.hashPrevBlock != pindexPrev->GetBlockHash()
+        ) {
+            return state.Invalid(
+                BlockValidationResult::BLOCK_INVALID_PREV,
+                "bad-prevblk",
+                "proof-of-work context does not match header"
+            );
+        }
 
-    if (block.fChecked)
+        if (
+            pindexPrev == nullptr &&
+            consensusParams.nRandomXActivationHeight > 0 &&
+            block.GetHash() != consensusParams.hashGenesisBlock
+        ) {
+            return state.Invalid(
+                BlockValidationResult::BLOCK_MISSING_PREV,
+                "prev-blk-not-found",
+                "contextual proof of work requires previous block"
+            );
+        }
+    }
+
+    if (block.fChecked) {
         return true;
+    }
 
-    // Check that the header is valid (particularly PoW).  This is mostly
-    // redundant with the call in AcceptBlockHeader.
-    if (!CheckBlockHeader(block, state, consensusParams, fCheckPOW))
+    // Verify the appropriate proof-of-work algorithm using
+    // the candidate block's actual height and ancestry.
+    if (!CheckBlockHeader(
+            block,
+            state,
+            consensusParams,
+            pindexPrev,
+            fCheckPOW
+        )) {
         return false;
+    }
 
-    // Signet only: check block solution
-    if (consensusParams.signet_blocks && fCheckPOW && !CheckSignetBlockSolution(block, consensusParams)) {
-        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-blksig", "signet block signature validation failure");
+    // Signet only: check block solution.
+    if (
+        consensusParams.signet_blocks &&
+        fCheckPOW &&
+        !CheckSignetBlockSolution(block, consensusParams)
+    ) {
+        return state.Invalid(
+            BlockValidationResult::BLOCK_CONSENSUS,
+            "bad-signet-blksig",
+            "signet block signature validation failure"
+        );
     }
 
     // Check the merkle root.
-    if (fCheckMerkleRoot && !CheckMerkleRoot(block, state)) {
+    if (
+        fCheckMerkleRoot &&
+        !CheckMerkleRoot(block, state)
+    ) {
         return false;
     }
 
-    // All potential-corruption validation must be done before we do any
-    // transaction validation, as otherwise we may mark the header as invalid
-    // because we receive the wrong transactions for it.
-    // Note that witness malleability is checked in ContextualCheckBlock, so no
-    // checks that use witness data may be performed here.
+    // All potential-corruption validation must be done before
+    // transaction validation.
 
-    // Size limits
     if (block.vtx.empty()) {
-    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-length", "empty block");
+        return state.Invalid(
+            BlockValidationResult::BLOCK_CONSENSUS,
+            "bad-blk-length",
+            "empty block"
+        );
     }
 
-    // Non-contextual raw sanity cap.
-    //
-    // Native P2QR adjusted block weight requires prevouts, so CheckBlock()
-    // cannot enforce the final post-P2QR adjusted weight rule here.
-    // Keep a larger raw safety cap to prevent absurd physical blocks, then
-    // enforce P2QR-adjusted weight contextually when the UTXO view is available.
-    if (block.vtx.size() * WITNESS_SCALE_FACTOR > MAX_P2QR_RAW_BLOCK_WEIGHT ||
-        ::GetSerializeSize(TX_NO_WITNESS(block)) * WITNESS_SCALE_FACTOR > MAX_P2QR_RAW_BLOCK_WEIGHT) {
-        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-length", "raw size limits failed");
+    // Preserve the existing P2QR raw block weight safety cap.
+    if (
+        block.vtx.size() * WITNESS_SCALE_FACTOR >
+            MAX_P2QR_RAW_BLOCK_WEIGHT ||
+        ::GetSerializeSize(TX_NO_WITNESS(block)) *
+            WITNESS_SCALE_FACTOR >
+            MAX_P2QR_RAW_BLOCK_WEIGHT
+    ) {
+        return state.Invalid(
+            BlockValidationResult::BLOCK_CONSENSUS,
+            "bad-blk-length",
+            "raw size limits failed"
+        );
     }
 
-    // First transaction must be coinbase, the rest must not be
-    if (block.vtx.empty() || !block.vtx[0]->IsCoinBase())
-        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-missing", "first tx is not coinbase");
-    for (unsigned int i = 1; i < block.vtx.size(); i++)
-        if (block.vtx[i]->IsCoinBase())
-            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-multiple", "more than one coinbase");
+    // First transaction must be coinbase.
+    if (
+        block.vtx.empty() ||
+        !block.vtx[0]->IsCoinBase()
+    ) {
+        return state.Invalid(
+            BlockValidationResult::BLOCK_CONSENSUS,
+            "bad-cb-missing",
+            "first tx is not coinbase"
+        );
+    }
 
-    // Check transactions
-    // Must check for duplicate inputs (see CVE-2018-17144)
-    for (const auto& tx : block.vtx) {
-        TxValidationState tx_state;
-        if (!CheckTransaction(*tx, tx_state)) {
-            // CheckBlock() does context-free validation checks. The only
-            // possible failures are consensus failures.
-            assert(tx_state.GetResult() == TxValidationResult::TX_CONSENSUS);
-            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, tx_state.GetRejectReason(),
-                                 strprintf("Transaction check failed (tx hash %s) %s", tx->GetHash().ToString(), tx_state.GetDebugMessage()));
+    // No subsequent transaction may be coinbase.
+    for (
+        unsigned int i = 1;
+        i < block.vtx.size();
+        i++
+    ) {
+        if (block.vtx[i]->IsCoinBase()) {
+            return state.Invalid(
+                BlockValidationResult::BLOCK_CONSENSUS,
+                "bad-cb-multiple",
+                "more than one coinbase"
+            );
         }
     }
+
+    // Check transactions, including duplicate inputs.
+    for (const auto& tx : block.vtx) {
+        TxValidationState tx_state;
+
+        if (!CheckTransaction(*tx, tx_state)) {
+            assert(
+                tx_state.GetResult() ==
+                TxValidationResult::TX_CONSENSUS
+            );
+
+            return state.Invalid(
+                BlockValidationResult::BLOCK_CONSENSUS,
+                tx_state.GetRejectReason(),
+                strprintf(
+                    "Transaction check failed (tx hash %s) %s",
+                    tx->GetHash().ToString(),
+                    tx_state.GetDebugMessage()
+                )
+            );
+        }
+    }
+
     unsigned int nSigOps = 0;
-    for (const auto& tx : block.vtx)
-    {
+
+    for (const auto& tx : block.vtx) {
         nSigOps += GetLegacySigOpCount(*tx);
     }
-    if (nSigOps * WITNESS_SCALE_FACTOR > MAX_BLOCK_SIGOPS_COST)
-        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-sigops", "out-of-bounds SigOpCount");
 
-    if (fCheckPOW && fCheckMerkleRoot)
+    if (
+        nSigOps * WITNESS_SCALE_FACTOR >
+        MAX_BLOCK_SIGOPS_COST
+    ) {
+        return state.Invalid(
+            BlockValidationResult::BLOCK_CONSENSUS,
+            "bad-blk-sigops",
+            "out-of-bounds SigOpCount"
+        );
+    }
+
+    // Cache only when both PoW and merkle verification
+    // have actually been requested and completed.
+    if (fCheckPOW && fCheckMerkleRoot) {
         block.fChecked = true;
+    }
 
     return true;
 }
@@ -4610,10 +4773,90 @@ std::vector<unsigned char> ChainstateManager::GenerateCoinbaseCommitment(CBlock&
     return commitment;
 }
 
-bool HasValidProofOfWork(const std::vector<CBlockHeader>& headers, const Consensus::Params& consensusParams)
+bool HasValidProofOfWork(
+    const std::vector<CBlockHeader>& headers,
+    const Consensus::Params& consensusParams,
+    const CBlockIndex* chain_start
+)
 {
-    return std::all_of(headers.cbegin(), headers.cend(),
-            [&](const auto& header) { return CheckProofOfWork(header.GetHash(), header.nBits, consensusParams);});
+    if (headers.empty()) {
+        return true;
+    }
+
+    // Preserve context-independent verification on
+    // networks that have no RandomX activation.
+    if (chain_start == nullptr) {
+        if (consensusParams.nRandomXActivationHeight > 0) {
+            return false;
+        }
+
+        return std::all_of(
+            headers.cbegin(),
+            headers.cend(),
+            [&](const CBlockHeader& header) {
+                return CheckProofOfWork(
+                    header.GetHash(),
+                    header.nBits,
+                    consensusParams
+                );
+            }
+        );
+    }
+
+    RandomXSeedHistory seeds;
+
+    if (consensusParams.nRandomXActivationHeight > 0) {
+        seeds.Reset(chain_start);
+    }
+
+    int64_t height = chain_start->nHeight;
+
+    uint256 previousHash =
+        chain_start->GetBlockHash();
+
+    for (const CBlockHeader& header : headers) {
+        ++height;
+
+        if (
+            height > std::numeric_limits<int>::max() ||
+            header.hashPrevBlock != previousHash
+        ) {
+            return false;
+        }
+
+        uint256 seed;
+
+        if (IsRandomXEnabled(height, consensusParams)) {
+            const auto expectedSeed =
+                seeds.GetSeed(static_cast<int>(height));
+
+            if (!expectedSeed.has_value()) {
+                return false;
+            }
+
+            seed = *expectedSeed;
+        }
+
+        if (!CheckProofOfWorkAtHeight(
+                header,
+                height,
+                seed,
+                consensusParams
+            )) {
+            return false;
+        }
+
+        previousHash = header.GetHash();
+
+        if (consensusParams.nRandomXActivationHeight > 0) {
+            seeds.Append(
+                static_cast<int>(height),
+                previousHash
+            );
+        }
+    }
+
+    return true;
 }
 
 bool IsBlockMutated(const CBlock& block, bool check_witness_root)
@@ -4813,109 +5056,217 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     return true;
 }
 
-bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValidationState& state, CBlockIndex** ppindex, bool min_pow_checked)
+bool ChainstateManager::AcceptBlockHeader(
+    const CBlockHeader& block,
+    BlockValidationState& state,
+    CBlockIndex** ppindex,
+    bool min_pow_checked
+)
 {
     AssertLockHeld(cs_main);
 
-    // Check for duplicate
-    uint256 hash = block.GetHash();
-    BlockMap::iterator miSelf{m_blockman.m_block_index.find(hash)};
+    const uint256 hash = block.GetHash();
+
+    CBlockIndex* pindexPrev = nullptr;
+
+    BlockMap::iterator miSelf{
+        m_blockman.m_block_index.find(hash)
+    };
+
     if (hash != GetConsensus().hashGenesisBlock) {
+
+        // Check for duplicate headers.
         if (miSelf != m_blockman.m_block_index.end()) {
-            // Block header is already known.
             CBlockIndex* pindex = &(miSelf->second);
-            if (ppindex)
+
+            if (ppindex) {
                 *ppindex = pindex;
-            if (pindex->nStatus & BLOCK_FAILED_MASK) {
-                LogDebug(BCLog::VALIDATION, "%s: block %s is marked invalid\n", __func__, hash.ToString());
-                return state.Invalid(BlockValidationResult::BLOCK_CACHED_INVALID, "duplicate-invalid");
             }
+
+            if (pindex->nStatus & BLOCK_FAILED_MASK) {
+                LogDebug(
+                    BCLog::VALIDATION,
+                    "%s: block %s is marked invalid\n",
+                    __func__,
+                    hash.ToString()
+                );
+
+                return state.Invalid(
+                    BlockValidationResult::BLOCK_CACHED_INVALID,
+                    "duplicate-invalid"
+                );
+            }
+
             return true;
         }
 
-        if (!CheckBlockHeader(block, state, GetConsensus())) {
-            LogDebug(BCLog::VALIDATION, "%s: Consensus::CheckBlockHeader: %s, %s\n", __func__, hash.ToString(), state.ToString());
-            return false;
-        }
+        // Resolve the previous block before validating PoW.
+        BlockMap::iterator mi{
+            m_blockman.m_block_index.find(
+                block.hashPrevBlock
+            )
+        };
 
-        // Get prev block index
-        CBlockIndex* pindexPrev = nullptr;
-        BlockMap::iterator mi{m_blockman.m_block_index.find(block.hashPrevBlock)};
         if (mi == m_blockman.m_block_index.end()) {
-            LogDebug(BCLog::VALIDATION, "header %s has prev block not found: %s\n", hash.ToString(), block.hashPrevBlock.ToString());
-            return state.Invalid(BlockValidationResult::BLOCK_MISSING_PREV, "prev-blk-not-found");
+            LogDebug(
+                BCLog::VALIDATION,
+                "header %s has prev block not found: %s\n",
+                hash.ToString(),
+                block.hashPrevBlock.ToString()
+            );
+
+            return state.Invalid(
+                BlockValidationResult::BLOCK_MISSING_PREV,
+                "prev-blk-not-found"
+            );
         }
-        pindexPrev = &((*mi).second);
+
+        pindexPrev = &(mi->second);
+
         if (pindexPrev->nStatus & BLOCK_FAILED_MASK) {
-            LogDebug(BCLog::VALIDATION, "header %s has prev block invalid: %s\n", hash.ToString(), block.hashPrevBlock.ToString());
-            return state.Invalid(BlockValidationResult::BLOCK_INVALID_PREV, "bad-prevblk");
+            LogDebug(
+                BCLog::VALIDATION,
+                "header %s has prev block invalid: %s\n",
+                hash.ToString(),
+                block.hashPrevBlock.ToString()
+            );
+
+            return state.Invalid(
+                BlockValidationResult::BLOCK_INVALID_PREV,
+                "bad-prevblk"
+            );
         }
-        if (!ContextualCheckBlockHeader(block, state, m_blockman, *this, pindexPrev)) {
-            LogDebug(BCLog::VALIDATION, "%s: Consensus::ContextualCheckBlockHeader: %s, %s\n", __func__, hash.ToString(), state.ToString());
+
+        // Validate the required difficulty, timestamps,
+        // checkpoints and version before expensive PoW.
+        if (!ContextualCheckBlockHeader(
+                block,
+                state,
+                m_blockman,
+                *this,
+                pindexPrev
+            )) {
+            LogDebug(
+                BCLog::VALIDATION,
+                "%s: Consensus::ContextualCheckBlockHeader: %s, %s\n",
+                __func__,
+                hash.ToString(),
+                state.ToString()
+            );
+
             return false;
         }
 
-        /* Determine if this block descends from any block which has been found
-         * invalid (m_failed_blocks), then mark pindexPrev and any blocks between
-         * them as failed. For example:
-         *
-         *                D3
-         *              /
-         *      B2 - C2
-         *    /         \
-         *  A             D2 - E2 - F2
-         *    \
-         *      B1 - C1 - D1 - E1
-         *
-         * In the case that we attempted to reorg from E1 to F2, only to find
-         * C2 to be invalid, we would mark D2, E2, and F2 as BLOCK_FAILED_CHILD
-         * but NOT D3 (it was not in any of our candidate sets at the time).
-         *
-         * In any case D3 will also be marked as BLOCK_FAILED_CHILD at restart
-         * in LoadBlockIndex.
-         */
+        // Preserve failed-ancestor detection.
         if (!pindexPrev->IsValid(BLOCK_VALID_SCRIPTS)) {
-            // The above does not mean "invalid": it checks if the previous block
-            // hasn't been validated up to BLOCK_VALID_SCRIPTS. This is a performance
-            // optimization, in the common case of adding a new block to the tip,
-            // we don't need to iterate over the failed blocks list.
-            for (const CBlockIndex* failedit : m_failed_blocks) {
-                if (pindexPrev->GetAncestor(failedit->nHeight) == failedit) {
-                    assert(failedit->nStatus & BLOCK_FAILED_VALID);
-                    CBlockIndex* invalid_walk = pindexPrev;
+            for (
+                const CBlockIndex* failedit :
+                m_failed_blocks
+            ) {
+                if (
+                    pindexPrev->GetAncestor(
+                        failedit->nHeight
+                    ) == failedit
+                ) {
+                    assert(
+                        failedit->nStatus &
+                        BLOCK_FAILED_VALID
+                    );
+
+                    CBlockIndex* invalid_walk =
+                        pindexPrev;
+
                     while (invalid_walk != failedit) {
-                        invalid_walk->nStatus |= BLOCK_FAILED_CHILD;
-                        m_blockman.m_dirty_blockindex.insert(invalid_walk);
+                        invalid_walk->nStatus |=
+                            BLOCK_FAILED_CHILD;
+
+                        m_blockman.m_dirty_blockindex.insert(
+                            invalid_walk
+                        );
+
                         invalid_walk = invalid_walk->pprev;
                     }
-                    LogDebug(BCLog::VALIDATION, "header %s has prev block invalid: %s\n", hash.ToString(), block.hashPrevBlock.ToString());
-                    return state.Invalid(BlockValidationResult::BLOCK_INVALID_PREV, "bad-prevblk");
+
+                    LogDebug(
+                        BCLog::VALIDATION,
+                        "header %s has prev block invalid: %s\n",
+                        hash.ToString(),
+                        block.hashPrevBlock.ToString()
+                    );
+
+                    return state.Invalid(
+                        BlockValidationResult::BLOCK_INVALID_PREV,
+                        "bad-prevblk"
+                    );
                 }
             }
         }
     }
+
+    // Preserve minimum-chainwork anti-DoS protection.
     if (!min_pow_checked) {
-        LogDebug(BCLog::VALIDATION, "%s: not adding new block header %s, missing anti-dos proof-of-work validation\n", __func__, hash.ToString());
-        return state.Invalid(BlockValidationResult::BLOCK_HEADER_LOW_WORK, "too-little-chainwork");
+        LogDebug(
+            BCLog::VALIDATION,
+            "%s: not adding new block header %s, "
+            "missing anti-dos proof-of-work validation\n",
+            __func__,
+            hash.ToString()
+        );
+
+        return state.Invalid(
+            BlockValidationResult::BLOCK_HEADER_LOW_WORK,
+            "too-little-chainwork"
+        );
     }
-    CBlockIndex* pindex{m_blockman.AddToBlockIndex(block, m_best_header)};
 
-    if (ppindex)
-        *ppindex = pindex;
-
-    // Since this is the earliest point at which we have determined that a
-    // header is both new and valid, log here.
+    // Mandatory algorithm-specific PoW validation.
     //
-    // These messages are valuable for detecting potential selfish mining behavior;
-    // if multiple displacing headers are seen near simultaneously across many
-    // nodes in the network, this might be an indication of selfish mining. Having
-    // this log by default when not in IBD ensures broad availability of this data
-    // in case investigation is merited.
+    // Before RandomX activation: SHA256d.
+    // At and after RandomX activation: RandomX V2.
+    //
+    // No header may enter the block index without passing
+    // the appropriate proof-of-work check.
+    if (!CheckBlockHeader(
+            block,
+            state,
+            GetConsensus(),
+            pindexPrev
+        )) {
+        LogDebug(
+            BCLog::VALIDATION,
+            "%s: Consensus::CheckBlockHeader: %s, %s\n",
+            __func__,
+            hash.ToString(),
+            state.ToString()
+        );
+
+        return false;
+    }
+
+    CBlockIndex* pindex{
+        m_blockman.AddToBlockIndex(
+            block,
+            m_best_header
+        )
+    };
+
+    if (ppindex) {
+        *ppindex = pindex;
+    }
+
     const auto msg = strprintf(
-        "Saw new header hash=%s height=%d", hash.ToString(), pindex->nHeight);
+        "Saw new header hash=%s height=%d",
+        hash.ToString(),
+        pindex->nHeight
+    );
 
     if (IsInitialBlockDownload()) {
-        LogPrintLevel(BCLog::VALIDATION, BCLog::Level::Debug, "%s\n", msg);
+        LogPrintLevel(
+            BCLog::VALIDATION,
+            BCLog::Level::Debug,
+            "%s\n",
+            msg
+        );
     } else {
         LogPrintf("%s\n", msg);
     }
@@ -5032,8 +5383,20 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
 
     const CChainParams& params{GetParams()};
 
-    if (!CheckBlock(block, state, params.GetConsensus()) ||
-        !ContextualCheckBlock(block, state, *this, pindex->pprev)) {
+    if (!CheckBlock(
+        block,
+        state,
+        params.GetConsensus(),
+        true,
+        true,
+        pindex->pprev
+    ) ||
+    !ContextualCheckBlock(
+        block,
+        state,
+        *this,
+        pindex->pprev
+    )) {
         if (state.IsInvalid() && state.GetResult() != BlockValidationResult::BLOCK_MUTATED) {
             pindex->nStatus |= BLOCK_FAILED_VALID;
             m_blockman.m_dirty_blockindex.insert(pindex);
@@ -5099,7 +5462,25 @@ bool ChainstateManager::ProcessNewBlock(const std::shared_ptr<const CBlock>& blo
         // malleability that cause CheckBlock() to fail; see e.g. CVE-2012-2459 and
         // https://lists.linuxfoundation.org/pipermail/kvanta5-dev/2019-February/016697.html.  Because CheckBlock() is
         // not very expensive, the anti-DoS benefits of caching failure (of a definitely-invalid block) are not substantial.
-        bool ret = CheckBlock(*block, state, GetConsensus());
+        const CBlockIndex* pindexPrev = nullptr;
+
+        const auto miPrev =
+            m_blockman.m_block_index.find(
+                block->hashPrevBlock
+            );
+
+         if (miPrev != m_blockman.m_block_index.end()) {
+             pindexPrev = &(miPrev->second);
+         }
+
+         bool ret = CheckBlock(
+            *block,
+            state,
+            GetConsensus(),
+            true,
+            true,
+            pindexPrev
+        );
         if (ret) {
             // Store to disk
             ret = AcceptBlock(block, state, &pindex, force_processing, nullptr, new_block, min_pow_checked);
@@ -5167,7 +5548,14 @@ bool TestBlockValidity(BlockValidationState& state,
         LogError("%s: Consensus::ContextualCheckBlockHeader: %s\n", __func__, state.ToString());
         return false;
     }
-    if (!CheckBlock(block, state, chainparams.GetConsensus(), fCheckPOW, fCheckMerkleRoot)) {
+    if (!CheckBlock(
+        block,
+        state,
+        chainparams.GetConsensus(),
+        fCheckPOW,
+        fCheckMerkleRoot,
+        pindexPrev
+    )) {
         LogError("%s: Consensus::CheckBlock: %s\n", __func__, state.ToString());
         return false;
     }
@@ -5294,7 +5682,17 @@ VerifyDBResult CVerifyDB::VerifyDB(
             return VerifyDBResult::CORRUPTED_BLOCK_DB;
         }
         // check level 1: verify block validity
-        if (nCheckLevel >= 1 && !CheckBlock(block, state, consensus_params)) {
+        if (
+           nCheckLevel >= 1 &&
+           !CheckBlock(
+              block,
+              state,
+              consensus_params,
+              true,
+              true,
+              pindex->pprev
+            )
+         ) {
             LogPrintf("Verification error: found bad block at %d, hash=%s (%s)\n",
                       pindex->nHeight, pindex->GetBlockHash().ToString(), state.ToString());
             return VerifyDBResult::CORRUPTED_BLOCK_DB;

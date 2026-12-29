@@ -105,53 +105,129 @@ bool BlockTreeDB::ReadFlag(const std::string& name, bool& fValue)
     return true;
 }
 
-bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, std::function<CBlockIndex*(const uint256&)> insertBlockIndex, const util::SignalInterrupt& interrupt)
+bool BlockTreeDB::LoadBlockIndexGuts(
+    const Consensus::Params& consensusParams,
+    std::function<CBlockIndex*(const uint256&)> insertBlockIndex,
+    const util::SignalInterrupt& interrupt
+)
 {
     AssertLockHeld(::cs_main);
+
     std::unique_ptr<CDBIterator> pcursor{
         NewIterator(
             DB_BLOCK_INDEX,
-            static_cast<uint8_t>(DB_BLOCK_INDEX + 1))
+            static_cast<uint8_t>(DB_BLOCK_INDEX + 1)
+        )
     };
+
     pcursor->SeekToFirst();
 
-    // Load m_block_index
+    // Load block-index records without contextual PoW verification.
+    // Records are stored in hash order, so the required RandomX
+    // seed ancestry may not yet have been loaded.
     while (pcursor->Valid()) {
-        if (interrupt) return false;
+        if (interrupt) {
+            return false;
+        }
+
         std::pair<uint8_t, uint256> key;
-        if (pcursor->GetKey(key) && key.first == DB_BLOCK_INDEX) {
-            CDiskBlockIndex diskindex;
-            if (pcursor->GetValue(diskindex)) {
-                // Construct block index object
-                CBlockIndex* pindexNew = insertBlockIndex(diskindex.ConstructBlockHash());
-                pindexNew->pprev          = insertBlockIndex(diskindex.hashPrev);
-                pindexNew->nHeight        = diskindex.nHeight;
-                pindexNew->nFile          = diskindex.nFile;
-                pindexNew->nDataPos       = diskindex.nDataPos;
-                pindexNew->nUndoPos       = diskindex.nUndoPos;
-                pindexNew->nVersion       = diskindex.nVersion;
-                pindexNew->hashMerkleRoot = diskindex.hashMerkleRoot;
-                pindexNew->nTime          = diskindex.nTime;
-                pindexNew->nBits          = diskindex.nBits;
-                pindexNew->nNonce         = diskindex.nNonce;
-                pindexNew->nStatus        = diskindex.nStatus;
-                pindexNew->nTx            = diskindex.nTx;
 
-                if (!CheckProofOfWork(pindexNew->GetBlockHash(), pindexNew->nBits, consensusParams)) {
-                    LogError("%s: CheckProofOfWork failed: %s\n", __func__, pindexNew->ToString());
-                    return false;
-                }
-
-                pcursor->Next();
-            } else {
-                LogError("%s: failed to read value\n", __func__);
-                return false;
-            }
-        } else {
+        if (
+            !pcursor->GetKey(key) ||
+            key.first != DB_BLOCK_INDEX
+        ) {
             break;
         }
+
+        CDiskBlockIndex diskindex;
+
+        if (!pcursor->GetValue(diskindex)) {
+            LogError(
+                "%s: failed to read value\n",
+                __func__
+            );
+
+            return false;
+        }
+
+        const uint256 blockHash =
+            diskindex.ConstructBlockHash();
+
+        if (
+            blockHash.IsNull() ||
+            blockHash != key.second
+        ) {
+            LogError(
+                "%s: block index key does not match header hash\n",
+                __func__
+            );
+
+            return false;
+        }
+
+        if (
+            diskindex.nHeight < 0 ||
+            !DeriveTarget(
+                diskindex.nBits,
+                GetPowLimitForHeight(
+                    diskindex.nHeight,
+                    consensusParams
+                )
+            ).has_value()
+        ) {
+            LogError(
+                "%s: invalid block index target or height: %s\n",
+                __func__,
+                blockHash.ToString()
+            );
+
+            return false;
+        }
+
+        CBlockIndex* pindexNew =
+            insertBlockIndex(blockHash);
+
+        pindexNew->pprev =
+            insertBlockIndex(diskindex.hashPrev);
+
+        pindexNew->nHeight =
+            diskindex.nHeight;
+
+        pindexNew->nFile =
+            diskindex.nFile;
+
+        pindexNew->nDataPos =
+            diskindex.nDataPos;
+
+        pindexNew->nUndoPos =
+            diskindex.nUndoPos;
+
+        pindexNew->nVersion =
+            diskindex.nVersion;
+
+        pindexNew->hashMerkleRoot =
+            diskindex.hashMerkleRoot;
+
+        pindexNew->nTime =
+            diskindex.nTime;
+
+        pindexNew->nBits =
+            diskindex.nBits;
+
+        pindexNew->nNonce =
+            diskindex.nNonce;
+
+        pindexNew->nStatus =
+            diskindex.nStatus;
+
+        pindexNew->nTx =
+            diskindex.nTx;
+
+        pcursor->Next();
     }
 
+    // Full PoW verification is performed by LoadBlockIndex()
+    // after ancestry is available.
     return true;
 }
 } // namespace kernel
@@ -400,77 +476,289 @@ CBlockIndex* BlockManager::InsertBlockIndex(const uint256& hash)
     return pindex;
 }
 
-bool BlockManager::LoadBlockIndex(const std::optional<uint256>& snapshot_blockhash)
+bool BlockManager::LoadBlockIndex(
+    const std::optional<uint256>& snapshot_blockhash
+)
 {
     if (!m_block_tree_db->LoadBlockIndexGuts(
-            GetConsensus(), [this](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return this->InsertBlockIndex(hash); }, m_interrupt)) {
+            GetConsensus(),
+            [this](const uint256& hash)
+                EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+            {
+                return this->InsertBlockIndex(hash);
+            },
+            m_interrupt
+        )) {
         return false;
     }
 
     if (snapshot_blockhash) {
-        const std::optional<AssumeutxoData> maybe_au_data = GetParams().AssumeutxoForBlockhash(*snapshot_blockhash);
+        const std::optional<AssumeutxoData> maybe_au_data =
+            GetParams().AssumeutxoForBlockhash(
+                *snapshot_blockhash
+            );
+
         if (!maybe_au_data) {
-            m_opts.notifications.fatalError(strprintf(_("Assumeutxo data not found for the given blockhash '%s'."), snapshot_blockhash->ToString()));
+            m_opts.notifications.fatalError(
+                strprintf(
+                    _("Assumeutxo data not found for the given blockhash '%s'."),
+                    snapshot_blockhash->ToString()
+                )
+            );
+
             return false;
         }
-        const AssumeutxoData& au_data = *Assert(maybe_au_data);
-        m_snapshot_height = au_data.height;
-        CBlockIndex* base{LookupBlockIndex(*snapshot_blockhash)};
 
-        // Since m_chain_tx_count (responsible for estimated progress) isn't persisted
-        // to disk, we must bootstrap the value for assumedvalid chainstates
-        // from the hardcoded assumeutxo chainparams.
-        base->m_chain_tx_count = au_data.m_chain_tx_count;
-        LogPrintf("[snapshot] set m_chain_tx_count=%d for %s\n", au_data.m_chain_tx_count, snapshot_blockhash->ToString());
+        const AssumeutxoData& au_data =
+            *Assert(maybe_au_data);
+
+        m_snapshot_height = au_data.height;
+
+        CBlockIndex* base{
+            LookupBlockIndex(*snapshot_blockhash)
+        };
+
+        if (
+            base == nullptr ||
+            base->nHeight != au_data.height
+        ) {
+            LogError(
+                "%s: invalid Assumeutxo base block\n",
+                __func__
+            );
+
+            return false;
+        }
+
+        base->m_chain_tx_count =
+            au_data.m_chain_tx_count;
+
+        LogPrintf(
+            "[snapshot] set m_chain_tx_count=%d for %s\n",
+            au_data.m_chain_tx_count,
+            snapshot_blockhash->ToString()
+        );
+
     } else {
-        // If this isn't called with a snapshot blockhash, make sure the cached snapshot height
-        // is null. This is relevant during snapshot completion, when the blockman may be loaded
-        // with a height that then needs to be cleared after the snapshot is fully validated.
         m_snapshot_height.reset();
     }
 
-    Assert(m_snapshot_height.has_value() == snapshot_blockhash.has_value());
+    Assert(
+        m_snapshot_height.has_value() ==
+        snapshot_blockhash.has_value()
+    );
 
-    // Calculate nChainWork
-    std::vector<CBlockIndex*> vSortedByHeight{GetAllBlockIndices()};
-    std::sort(vSortedByHeight.begin(), vSortedByHeight.end(),
-              CBlockIndexHeightOnlyComparator());
+    // Reconstruct and validate the block index in height order.
+    std::vector<CBlockIndex*> vSortedByHeight{
+        GetAllBlockIndices()
+    };
+
+    std::sort(
+        vSortedByHeight.begin(),
+        vSortedByHeight.end(),
+        CBlockIndexHeightOnlyComparator()
+    );
+
+    const Consensus::Params& consensusParams =
+        GetConsensus();
 
     CBlockIndex* previous_index{nullptr};
+
     for (CBlockIndex* pindex : vSortedByHeight) {
-        if (m_interrupt) return false;
-        if (previous_index && pindex->nHeight > previous_index->nHeight + 1) {
-            LogError("%s: block index is non-contiguous, index of height %d missing\n", __func__, previous_index->nHeight + 1);
+        if (m_interrupt) {
             return false;
         }
-        previous_index = pindex;
-        pindex->nChainWork = (pindex->pprev ? pindex->pprev->nChainWork : 0) + GetBlockProof(*pindex);
-        pindex->nTimeMax = (pindex->pprev ? std::max(pindex->pprev->nTimeMax, pindex->nTime) : pindex->nTime);
 
-        // We can link the chain of blocks for which we've received transactions at some point, or
-        // blocks that are assumed-valid on the basis of snapshot load (see
-        // PopulateAndValidateSnapshot()).
-        // Pruned nodes may have deleted the block.
-        if (pindex->nTx > 0) {
-            if (pindex->pprev) {
-                if (m_snapshot_height && pindex->nHeight == *m_snapshot_height &&
-                        pindex->GetBlockHash() == *snapshot_blockhash) {
-                    // Should have been set above; don't disturb it with code below.
-                    Assert(pindex->m_chain_tx_count > 0);
-                } else if (pindex->pprev->m_chain_tx_count > 0) {
-                    pindex->m_chain_tx_count = pindex->pprev->m_chain_tx_count + pindex->nTx;
-                } else {
-                    pindex->m_chain_tx_count = 0;
-                    m_blocks_unlinked.insert(std::make_pair(pindex->pprev, pindex));
-                }
-            } else {
-                pindex->m_chain_tx_count = pindex->nTx;
+        if (
+            previous_index &&
+            static_cast<int64_t>(pindex->nHeight) >
+                static_cast<int64_t>(previous_index->nHeight) + 1
+        ) {
+            LogError(
+                "%s: block index is non-contiguous, "
+                "index of height %d missing\n",
+                __func__,
+                previous_index->nHeight + 1
+            );
+
+            return false;
+        }
+
+        previous_index = pindex;
+
+        // Validate ancestry before attempting seed lookup.
+        if (pindex->nHeight == 0) {
+            if (
+                pindex->pprev != nullptr ||
+                pindex->GetBlockHash() !=
+                    consensusParams.hashGenesisBlock
+            ) {
+                LogError(
+                    "%s: invalid genesis block index\n",
+                    __func__
+                );
+
+                return false;
+            }
+        } else {
+            if (
+                pindex->nHeight < 0 ||
+                pindex->pprev == nullptr ||
+                pindex->pprev->nHeight !=
+                    pindex->nHeight - 1
+            ) {
+                LogError(
+                    "%s: invalid block index ancestry "
+                    "at height %d\n",
+                    __func__,
+                    pindex->nHeight
+                );
+
+                return false;
             }
         }
-        if (!(pindex->nStatus & BLOCK_FAILED_MASK) && pindex->pprev && (pindex->pprev->nStatus & BLOCK_FAILED_MASK)) {
+
+        const CBlockHeader header =
+            pindex->GetBlockHeader();
+
+        // The reconstructed header must match its stored block ID.
+        if (header.GetHash() != pindex->GetBlockHash()) {
+            LogError(
+                "%s: block index header hash mismatch "
+                "at height %d\n",
+                __func__,
+                pindex->nHeight
+            );
+
+            return false;
+        }
+
+        // Enforce the exact ASERT/RandomX target rules on
+        // indexes loaded from disk, including the activation reset.
+        const bool enforceForkDifficulty =
+            IsRandomXEnabled(
+                pindex->nHeight,
+                consensusParams
+            ) ||
+            GetASERTAnchorHeight(
+                pindex->nHeight,
+                consensusParams
+            ).has_value();
+
+        if (
+            pindex->pprev != nullptr &&
+            enforceForkDifficulty &&
+            header.nBits != GetNextWorkRequired(
+                pindex->pprev,
+                &header,
+                consensusParams
+            )
+        ) {
+            LogError(
+                "%s: incorrect fork-era difficulty "
+                "at height %d, hash=%s\n",
+                __func__,
+                pindex->nHeight,
+                pindex->GetBlockHash().ToString()
+            );
+
+            return false;
+        }
+
+        // Mandatory contextual proof-of-work verification.
+        //
+        // Parents have already been processed, so their
+        // ancestry and skip pointers are available.
+        try {
+            if (!CheckBlockProofOfWork(
+                    header,
+                    pindex->pprev,
+                    consensusParams
+                )) {
+                LogError(
+                    "%s: CheckBlockProofOfWork failed "
+                    "at height %d: %s\n",
+                    __func__,
+                    pindex->nHeight,
+                    pindex->GetBlockHash().ToString()
+                );
+
+                return false;
+            }
+        } catch (const std::exception& e) {
+            LogError(
+                "%s: proof-of-work initialization or "
+                "verification failure at height %d: %s\n",
+                __func__,
+                pindex->nHeight,
+                e.what()
+            );
+
+            return false;
+        }
+
+        // Accumulate chainwork only after successful verification.
+        pindex->nChainWork =
+            (
+                pindex->pprev
+                    ? pindex->pprev->nChainWork
+                    : 0
+            ) + GetBlockProof(*pindex);
+
+        pindex->nTimeMax =
+            pindex->pprev
+                ? std::max(
+                    pindex->pprev->nTimeMax,
+                    pindex->nTime
+                )
+                : pindex->nTime;
+
+        // Preserve existing transaction-count reconstruction.
+        if (pindex->nTx > 0) {
+            if (pindex->pprev) {
+                if (
+                    m_snapshot_height &&
+                    pindex->nHeight == *m_snapshot_height &&
+                    pindex->GetBlockHash() == *snapshot_blockhash
+                ) {
+                    Assert(pindex->m_chain_tx_count > 0);
+
+                } else if (
+                    pindex->pprev->m_chain_tx_count > 0
+                ) {
+                    pindex->m_chain_tx_count =
+                        pindex->pprev->m_chain_tx_count +
+                        pindex->nTx;
+
+                } else {
+                    pindex->m_chain_tx_count = 0;
+
+                    m_blocks_unlinked.insert(
+                        std::make_pair(
+                            pindex->pprev,
+                            pindex
+                        )
+                    );
+                }
+
+            } else {
+                pindex->m_chain_tx_count =
+                    pindex->nTx;
+            }
+        }
+
+        // Propagate failed-parent status.
+        if (
+            !(pindex->nStatus & BLOCK_FAILED_MASK) &&
+            pindex->pprev &&
+            (pindex->pprev->nStatus & BLOCK_FAILED_MASK)
+        ) {
             pindex->nStatus |= BLOCK_FAILED_CHILD;
+
             m_dirty_blockindex.insert(pindex);
         }
+
+        // Prepare efficient ancestor lookups for subsequent blocks.
         if (pindex->pprev) {
             pindex->BuildSkip();
         }
@@ -1001,51 +1289,191 @@ bool BlockManager::WriteBlockUndo(const CBlockUndo& blockundo, BlockValidationSt
     return true;
 }
 
-bool BlockManager::ReadBlock(CBlock& block, const FlatFilePos& pos) const
+bool BlockManager::ReadBlockData(
+    CBlock& block,
+    const FlatFilePos& pos
+) const
 {
     block.SetNull();
 
-    // Open history file to read
-    AutoFile filein{OpenBlockFile(pos, true)};
+    AutoFile filein{
+        OpenBlockFile(pos, true)
+    };
+
     if (filein.IsNull()) {
-        LogError("%s: OpenBlockFile failed for %s\n", __func__, pos.ToString());
+        LogError(
+            "%s: OpenBlockFile failed for %s\n",
+            __func__,
+            pos.ToString()
+        );
+
         return false;
     }
 
-    // Read block
     try {
         filein >> TX_WITH_WITNESS(block);
+
     } catch (const std::exception& e) {
-        LogError("%s: Deserialize or I/O error - %s at %s\n", __func__, e.what(), pos.ToString());
+        LogError(
+            "%s: Deserialize or I/O error - %s at %s\n",
+            __func__,
+            e.what(),
+            pos.ToString()
+        );
+
         return false;
     }
 
-    // Check the header
-    if (!CheckProofOfWork(block.GetHash(), block.nBits, GetConsensus())) {
-        LogError("%s: Errors in block header at %s\n", __func__, pos.ToString());
-        return false;
-    }
+    // Preserve Signet-specific validation.
+    if (
+        GetConsensus().signet_blocks &&
+        !CheckSignetBlockSolution(
+            block,
+            GetConsensus()
+        )
+    ) {
+        LogError(
+            "%s: Errors in block solution at %s\n",
+            __func__,
+            pos.ToString()
+        );
 
-    // Signet only: check block solution
-    if (GetConsensus().signet_blocks && !CheckSignetBlockSolution(block, GetConsensus())) {
-        LogError("%s: Errors in block solution at %s\n", __func__, pos.ToString());
         return false;
     }
 
     return true;
 }
 
-bool BlockManager::ReadBlock(CBlock& block, const CBlockIndex& index) const
+bool BlockManager::ReadBlock(
+    CBlock& block,
+    const FlatFilePos& pos
+) const
 {
-    const FlatFilePos block_pos{WITH_LOCK(cs_main, return index.GetBlockPos())};
+    if (!ReadBlockData(block, pos)) {
+        return false;
+    }
 
-    if (!ReadBlock(block, block_pos)) {
+    const Consensus::Params& consensusParams =
+        GetConsensus();
+
+    try {
+        bool valid;
+
+        if (consensusParams.nRandomXActivationHeight <= 0) {
+
+            // Preserve the original behavior for
+            // SHA256d-only networks.
+            valid = CheckProofOfWork(
+                block.GetHash(),
+                block.nBits,
+                consensusParams
+            );
+
+        } else {
+
+            // A positional read does not include a block index.
+            // Resolve the previous index to determine the actual
+            // candidate height and branch-specific RandomX seed.
+            const CBlockIndex* pindexPrev{
+                WITH_LOCK(
+                    cs_main,
+                    return LookupBlockIndex(
+                        block.hashPrevBlock
+                    )
+                )
+            };
+
+            valid = CheckBlockProofOfWork(
+                block,
+                pindexPrev,
+                consensusParams
+            );
+        }
+
+        if (!valid) {
+            LogError(
+                "%s: Invalid contextual proof of work "
+                "at %s\n",
+                __func__,
+                pos.ToString()
+            );
+
+            return false;
+        }
+
+    } catch (const std::exception& e) {
+        LogError(
+            "%s: Proof-of-work verification error "
+            "at %s: %s\n",
+            __func__,
+            pos.ToString(),
+            e.what()
+        );
+
         return false;
     }
-    if (block.GetHash() != index.GetBlockHash()) {
-        LogError("%s: GetHash() doesn't match index for %s at %s\n", __func__, index.ToString(), block_pos.ToString());
+
+    return true;
+}
+
+bool BlockManager::ReadBlock(
+    CBlock& block,
+    const CBlockIndex& index
+) const
+{
+    const FlatFilePos block_pos{
+        WITH_LOCK(
+            cs_main,
+            return index.GetBlockPos()
+        )
+    };
+
+    if (!ReadBlockData(block, block_pos)) {
         return false;
     }
+
+    const uint256 blockHash =
+        block.GetHash();
+
+    // The block index already contains a PoW-verified header.
+    // Authenticate the disk header against that exact identity.
+    if (blockHash != index.GetBlockHash()) {
+        LogError(
+            "%s: GetHash() doesn't match index "
+            "for %s at %s\n",
+            __func__,
+            index.ToString(),
+            block_pos.ToString()
+        );
+
+        return false;
+    }
+
+    // SHA256d verification is inexpensive; preserve the
+    // previous additional check for historical blocks.
+    if (!IsRandomXEnabled(
+            index.nHeight,
+            GetConsensus()
+        )) {
+        if (!CheckProofOfWork(
+                blockHash,
+                block.nBits,
+                GetConsensus()
+            )) {
+            LogError(
+                "%s: Invalid historical proof of work "
+                "at %s\n",
+                __func__,
+                block_pos.ToString()
+            );
+
+            return false;
+        }
+    }
+
+    // For RandomX blocks, matching the already-verified
+    // block-index identity authenticates the stored header
+    // without repeating the expensive RandomX computation.
     return true;
 }
 

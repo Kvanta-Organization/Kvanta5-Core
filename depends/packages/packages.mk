@@ -1,4 +1,4 @@
-packages:=lz4 zstd rocksdb
+packages:=lz4 zstd rocksdb randomx
 
 boost_packages = boost
 

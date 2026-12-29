@@ -151,7 +151,13 @@ private:
      */
     bool LoadBlockIndex(const std::optional<uint256>& snapshot_blockhash)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-
+    
+    /** Deserialize block data; callers must authenticate its header. */
+    bool ReadBlockData(
+       CBlock& block,
+       const FlatFilePos& pos
+    ) const;
+    
     /** Return false if block file or undo file flushing fails. */
     [[nodiscard]] bool FlushBlockFile(int blockfile_num, bool fFinalize, bool finalize_undo);
 

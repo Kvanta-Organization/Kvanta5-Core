@@ -10,6 +10,7 @@
 #include <chain.h>
 #include <consensus/params.h>
 #include <net.h> // For NodeId
+#include <pow.h>
 #include <primitives/block.h>
 #include <uint256.h>
 #include <util/bitdeque.h>
@@ -169,10 +170,10 @@ public:
     /** Process a batch of headers after sync through this mechanism begins.
      *
      * received_headers: headers received over the network.
-     *                   The caller has already checked continuity and verified
-     *                   that each header satisfies its claimed PoW target, but
-     *                   has not necessarily verified that the target itself is
-     *                   correct under consensus rules.
+     *                   The caller has checked basic header
+     *                   continuity. This synchronization state
+     *                   independently validates exact difficulty
+     *                   and algorithm-specific proof of work.
      *
      * full_headers_message: true when the message was at maximum capacity.
      *
@@ -203,7 +204,34 @@ protected:
 private:
     /** Rolling temporary CBlockIndex history used to reproduce KV5 DGW exactly
      * without inserting low-work headers into the global block index. */
-    using DgwHistory = std::deque<std::unique_ptr<CBlockIndex>>;
+    struct ASERTAnchor {
+        int height{-1};
+        uint32_t nBits{0};
+        int64_t parentTime{0};
+
+        bool IsValid() const
+        {
+            return height >= 0 && nBits != 0;
+        }
+    };
+
+    struct DgwHistory {
+    std::deque<std::unique_ptr<CBlockIndex>> blocks;
+
+    ASERTAnchor anchor;
+
+    RandomXSeedHistory seeds;
+
+    uint256 last_hash;
+
+    void clear()
+    {
+        blocks.clear();
+        anchor = ASERTAnchor{};
+        seeds = RandomXSeedHistory{};
+        last_hash.SetNull();
+    }
+    };
 
     /** Clear all in-progress download state and mark this object unusable. */
     void Finalize();

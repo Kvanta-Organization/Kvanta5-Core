@@ -41,7 +41,8 @@ static void SaveBlockBench(benchmark::Bench& bench)
 
 static void ReadBlockBench(benchmark::Bench& bench)
 {
-    const auto testing_setup{MakeNoLogFileContext<const TestingSetup>(ChainType::MAIN)};
+    // Historical SHA256d fixture, with no indexed parent.
+    const auto testing_setup{MakeNoLogFileContext<const TestingSetup>(ChainType::REGTEST)};
     auto& blockman{testing_setup->m_node.chainman->m_blockman};
     const auto pos{blockman.WriteBlock(CreateTestBlock(), 413'567)};
     CBlock block;

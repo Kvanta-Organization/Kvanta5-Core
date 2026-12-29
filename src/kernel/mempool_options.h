@@ -25,7 +25,7 @@ class ValidationSignals;
  *
  * Low-memory nodes can still override this with -maxmempool=<MB>.
  */
-static constexpr unsigned int DEFAULT_MAX_MEMPOOL_SIZE_MB{1000};
+static constexpr unsigned int DEFAULT_MAX_MEMPOOL_SIZE_MB{1280};
 /** Default for -maxmempool when blocksonly is set */
 static constexpr unsigned int DEFAULT_BLOCKSONLY_MAX_MEMPOOL_SIZE_MB{5};
 /** Default for -mempoolexpiry, expiration time for mempool transactions in hours */

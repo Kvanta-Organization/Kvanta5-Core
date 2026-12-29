@@ -43,6 +43,9 @@
 #include <validation.h>
 #include <validationinterface.h>
 
+#include <algorithm>
+#include <exception>
+#include <limits>
 #include <memory>
 #include <stdint.h>
 
@@ -65,7 +68,9 @@ using util::ToString;
  * This is display/RPC estimation only. It is not consensus logic.
  * Do not use single-block deltas for visible network hashrate because 1s/6s/10s blocks produce fake spikes.
  */
-static UniValue GetNetworkHashPS(int lookup, int height, const CChain& active_chain)
+static UniValue GetNetworkHashPS(
+    int lookup, int height, const CChain& active_chain,
+    const Consensus::Params& consensusParams)
 {
     static constexpr int KVANTA5_HASHRATE_LOOKBACK = 24;
 
@@ -106,9 +111,18 @@ static UniValue GetNetworkHashPS(int lookup, int height, const CChain& active_ch
         lookup = pb->nHeight;
     }
 
+    const bool randomx_active = IsRandomXEnabled(pb->nHeight, consensusParams);
+    if (randomx_active) {
+        lookup = std::min(lookup, pb->nHeight - consensusParams.nRandomXActivationHeight + 1);
+    }
+
     const CBlockIndex* pb0 = pb;
+    double randomx_work = 0.0;
 
     for (int i = 0; i < lookup && pb0->pprev != nullptr; ++i) {
+        if (randomx_active) {
+            randomx_work += GetDifficulty(*pb0, consensusParams);
+        }
         pb0 = pb0->pprev;
     }
 
@@ -130,6 +144,9 @@ static UniValue GetNetworkHashPS(int lookup, int height, const CChain& active_ch
         return 0;
     }
 
+    if (randomx_active) {
+        return randomx_work / static_cast<double>(timeDiff);
+    }
     const arith_uint256 workDiff = pb->nChainWork - pb0->nChainWork;
 
     return workDiff.getdouble() / static_cast<double>(timeDiff);
@@ -139,10 +156,10 @@ static RPCHelpMan getnetworkhashps()
 {
     return RPCHelpMan{"getnetworkhashps",
                 "\nReturns the estimated network hashes per second based on the last n blocks.\n"
-                "Pass in [blocks] to override # of blocks, -1 specifies since last difficulty change.\n"
+                "Pass in [blocks] to override # of blocks, -1 specifies the default 24-block estimation window.\n"
                 "Pass in [height] to estimate the network speed at the time when a certain block was found.\n",
                 {
-                    {"nblocks", RPCArg::Type::NUM, RPCArg::Default{120}, "The number of previous blocks to calculate estimate from, or -1 for blocks since last difficulty change."},
+                    {"nblocks", RPCArg::Type::NUM, RPCArg::Default{120}, "The number of previous blocks to calculate estimate from, or -1 for the default 24-block window."},
                     {"height", RPCArg::Type::NUM, RPCArg::Default{-1}, "To estimate at the time of the given height."},
                 },
                 RPCResult{
@@ -155,33 +172,114 @@ static RPCHelpMan getnetworkhashps()
 {
     ChainstateManager& chainman = EnsureAnyChainman(request.context);
     LOCK(cs_main);
-    return GetNetworkHashPS(self.Arg<int>("nblocks"), self.Arg<int>("height"), chainman.ActiveChain());
+    return GetNetworkHashPS(self.Arg<int>("nblocks"), self.Arg<int>("height"), chainman.ActiveChain(), chainman.GetConsensus());
 },
     };
 }
 
-static bool GenerateBlock(ChainstateManager& chainman, CBlock&& block, uint64_t& max_tries, std::shared_ptr<const CBlock>& block_out, bool process_new_block)
+static bool GenerateBlock(
+    ChainstateManager& chainman,
+    CBlock&& block,
+    uint64_t& max_tries,
+    std::shared_ptr<const CBlock>& block_out,
+    bool process_new_block
+)
 {
     block_out.reset();
-    block.hashMerkleRoot = BlockMerkleRoot(block);
 
-    while (max_tries > 0 && block.nNonce < std::numeric_limits<uint32_t>::max() && !CheckProofOfWork(block.GetHash(), block.nBits, chainman.GetConsensus()) && !chainman.m_interrupt) {
-        ++block.nNonce;
-        --max_tries;
+    block.hashMerkleRoot =
+        BlockMerkleRoot(block);
+
+    const Consensus::Params& consensusParams =
+        chainman.GetConsensus();
+
+    int64_t height;
+    uint256 seed;
+
+    {
+        LOCK(cs_main);
+
+        const CBlockIndex* pindexPrev =
+            chainman.m_blockman.LookupBlockIndex(
+                block.hashPrevBlock
+            );
+
+        if (pindexPrev == nullptr) {
+            throw JSONRPCError(
+                RPC_INTERNAL_ERROR,
+                "Mining block has unknown parent"
+            );
+        }
+
+        height =
+            static_cast<int64_t>(pindexPrev->nHeight) + 1;
+
+        // Resolve the RandomX seed once per block template.
+        if (IsRandomXEnabled(height, consensusParams)) {
+            seed = GetRandomXSeed(pindexPrev);
+        }
     }
-    if (max_tries == 0 || chainman.m_interrupt) {
+
+    try {
+        while (
+            max_tries > 0 &&
+            block.nNonce <
+                std::numeric_limits<uint32_t>::max() &&
+            !chainman.m_interrupt &&
+            !CheckProofOfWorkAtHeight(
+                block,
+                height,
+                seed,
+                consensusParams
+            )
+        ) {
+            ++block.nNonce;
+            --max_tries;
+        }
+
+    } catch (const std::exception& e) {
+        throw JSONRPCError(
+            RPC_INTERNAL_ERROR,
+            strprintf(
+                "Mining proof-of-work failure: %s",
+                e.what()
+            )
+        );
+    }
+
+    if (
+        max_tries == 0 ||
+        chainman.m_interrupt
+    ) {
         return false;
     }
-    if (block.nNonce == std::numeric_limits<uint32_t>::max()) {
+
+    if (
+        block.nNonce ==
+        std::numeric_limits<uint32_t>::max()
+    ) {
         return true;
     }
 
-    block_out = std::make_shared<const CBlock>(std::move(block));
+    block_out =
+        std::make_shared<const CBlock>(
+            std::move(block)
+        );
 
-    if (!process_new_block) return true;
+    if (!process_new_block) {
+        return true;
+    }
 
-    if (!chainman.ProcessNewBlock(block_out, /*force_processing=*/true, /*min_pow_checked=*/true, nullptr)) {
-        throw JSONRPCError(RPC_INTERNAL_ERROR, "ProcessNewBlock, block not accepted");
+    if (!chainman.ProcessNewBlock(
+            block_out,
+            /*force_processing=*/true,
+            /*min_pow_checked=*/true,
+            nullptr
+        )) {
+        throw JSONRPCError(
+            RPC_INTERNAL_ERROR,
+            "ProcessNewBlock, block not accepted"
+        );
     }
 
     return true;
@@ -491,8 +589,8 @@ static RPCHelpMan getmininginfo()
     if (BlockAssembler::m_last_block_weight) obj.pushKV("currentblockweight", *BlockAssembler::m_last_block_weight);
     if (BlockAssembler::m_last_block_num_txs) obj.pushKV("currentblocktx", *BlockAssembler::m_last_block_num_txs);
     obj.pushKV("bits", strprintf("%08x", tip.nBits));
-    obj.pushKV("difficulty", GetDifficulty(tip));
-    obj.pushKV("target", GetTarget(tip, chainman.GetConsensus().powLimit).GetHex());
+    obj.pushKV("difficulty", GetDifficulty(tip, chainman.GetConsensus()));
+    obj.pushKV("target", GetTarget(tip, GetPowLimitForHeight(tip.nHeight, chainman.GetConsensus())).GetHex());
     obj.pushKV("networkhashps",    getnetworkhashps().HandleRequest(request));
     obj.pushKV("pooledtx",         (uint64_t)mempool.size());
     obj.pushKV("chain", chainman.GetParams().GetChainTypeString());
@@ -503,8 +601,8 @@ static RPCHelpMan getmininginfo()
 
     next.pushKV("height", next_index.nHeight);
     next.pushKV("bits", strprintf("%08x", next_index.nBits));
-    next.pushKV("difficulty", GetDifficulty(next_index));
-    next.pushKV("target", GetTarget(next_index, chainman.GetConsensus().powLimit).GetHex());
+    next.pushKV("difficulty", GetDifficulty(next_index, chainman.GetConsensus()));
+    next.pushKV("target", GetTarget(next_index, GetPowLimitForHeight(next_index.nHeight, chainman.GetConsensus())).GetHex());
     obj.pushKV("next", next);
 
     if (chainman.GetParams().GetChainType() == ChainType::SIGNET) {
@@ -715,6 +813,9 @@ static RPCHelpMan getblocktemplate()
                 {RPCResult::Type::NUM_TIME, "curtime", "current timestamp in " + UNIX_EPOCH_TIME + ". Adjusted for the proposed BIP94 timewarp rule."},
                 {RPCResult::Type::STR, "bits", "compressed target of next block"},
                 {RPCResult::Type::NUM, "height", "The height of the next block"},
+                {RPCResult::Type::STR, "powalgo", "Required proof-of-work algorithm"},
+                {RPCResult::Type::STR_HEX, "seedhash", /*optional=*/true, "Raw 32-byte RandomX seed, without byte reversal"},
+                {RPCResult::Type::NUM, "seedheight", /*optional=*/true, "Height of the RandomX seed block"},
                 {RPCResult::Type::STR_HEX, "signet_challenge", /*optional=*/true, "Only on signet"},
                 {RPCResult::Type::STR_HEX, "default_witness_commitment", /*optional=*/true, "a valid witness commitment for the unmodified block template"},
             }},
@@ -957,12 +1058,17 @@ static RPCHelpMan getblocktemplate()
 
     UniValue aux(UniValue::VOBJ);
 
-    arith_uint256 hashTarget = arith_uint256().SetCompact(block.nBits);
+    const int64_t candidate_height = static_cast<int64_t>(pindexPrev->nHeight) + 1;
+    const bool randomx_active = IsRandomXEnabled(candidate_height, consensusParams);
+    const auto hashTarget = DeriveTarget(block.nBits, GetPowLimitForHeight(candidate_height, consensusParams));
+    if (!hashTarget) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Invalid block template target");
+    }
 
     UniValue aMutable(UniValue::VARR);
     aMutable.push_back("time");
     aMutable.push_back("transactions");
-    aMutable.push_back("prevblock");
+    if (!randomx_active) aMutable.push_back("prevblock");
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("capabilities", std::move(aCaps));
@@ -1026,7 +1132,7 @@ static RPCHelpMan getblocktemplate()
     result.pushKV("coinbaseaux", std::move(aux));
     result.pushKV("coinbasevalue", (int64_t)block.vtx[0]->vout[0].nValue);
     result.pushKV("longpollid", tip.GetHex() + ToString(nTransactionsUpdatedLast));
-    result.pushKV("target", hashTarget.GetHex());
+    result.pushKV("target", hashTarget->GetHex());
     result.pushKV("mintime", GetMinimumTime(pindexPrev, consensusParams.DifficultyAdjustmentInterval()));
     result.pushKV("mutable", std::move(aMutable));
     result.pushKV("noncerange", "00000000ffffffff");
@@ -1045,7 +1151,15 @@ static RPCHelpMan getblocktemplate()
     }
     result.pushKV("curtime", block.GetBlockTime());
     result.pushKV("bits", strprintf("%08x", block.nBits));
-    result.pushKV("height", (int64_t)(pindexPrev->nHeight+1));
+    result.pushKV("height", candidate_height);
+
+    result.pushKV("powalgo", randomx_active ? "kvanta5-randomx-v2" : "sha256d");
+    if (randomx_active) {
+        const uint256 seed = GetRandomXSeed(pindexPrev);
+        // Raw key bytes, not the byte-reversed display hash.
+        result.pushKV("seedhash", HexStr(seed));
+        result.pushKV("seedheight", GetRandomXSeedHeight(static_cast<int>(candidate_height)));
+    }
 
     if (consensusParams.signet_blocks) {
         result.pushKV("signet_challenge", HexStr(consensusParams.signet_challenge));

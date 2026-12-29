@@ -87,6 +87,8 @@ target_link_libraries(kvanta5kernel
     kvanta5_clientversion
     kvanta5_crypto
     kvanta5_rocksdb
+    kvanta5_randomx
+    kvanta5_randomx_pow
     secp256k1
     $<TARGET_NAME_IF_EXISTS:USDT::headers>
   PUBLIC

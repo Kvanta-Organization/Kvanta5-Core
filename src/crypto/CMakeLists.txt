@@ -57,6 +57,16 @@ target_link_libraries(kvanta5_crypto
     core_interface
 )
 
+add_library(kvanta5_randomx_pow STATIC EXCLUDE_FROM_ALL
+  randomx_pow.cpp
+)
+
+target_link_libraries(kvanta5_randomx_pow
+  PRIVATE
+    core_interface
+    kvanta5_randomx
+)
+
 if(HAVE_SSE41)
   target_compile_definitions(kvanta5_crypto PRIVATE ENABLE_SSE41)
   target_sources(kvanta5_crypto PRIVATE sha256_sse41.cpp)

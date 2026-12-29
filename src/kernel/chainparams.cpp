@@ -104,7 +104,10 @@ public:
         consensus.MinBIP9WarningHeight = 2500;
 
         consensus.nP2QRActivationHeight = 1;
-
+        consensus.nASERTActivationHeight = 232300;
+        consensus.nRandomXActivationHeight = 232300;
+        consensus.randomxPowLimit = uint256{"ffffffffffffffffffffffffffffffff""ffffffffffffffffffffffffffffffff"};
+        consensus.nRandomXInitialBits = 0x2100ffff;
         consensus.powLimit = uint256{"00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
         consensus.nPowTargetTimespan = 24 * 60 * 60;
         consensus.nPowTargetSpacing = 60;
@@ -164,6 +167,7 @@ public:
        checkpointData = {
           {
                   {25000, uint256("00000000000001efedcff845508c99bde521604602fc50952c0789ba9ffecc02")},
+                  {232400, uint256("62b349cafd675d40330cc65526f216233bae15e40c2c3b0508d41fd14abe4b52")}, //RandomX V2 Checkpoint 
            }
         };
 
@@ -209,12 +213,16 @@ public:
         consensus.BIP65Height = 225;
         consensus.BIP66Height = 230;
         consensus.CSVHeight = 235;
-        consensus.SegwitHeight = 240;
-        consensus.nP2QRActivationHeight = 5;
+        consensus.SegwitHeight = std::numeric_limits<int>::max();
+        consensus.nP2QRActivationHeight = 1;
+        consensus.nASERTActivationHeight = 2; // Set activation height
+        consensus.nRandomXActivationHeight = 2;
+        consensus.randomxPowLimit = uint256{"ffffffffffffffffffffffffffffffff""ffffffffffffffffffffffffffffffff"};
+        consensus.nRandomXInitialBits = 0x2100ffff;
         consensus.MinBIP9WarningHeight = 0;
         consensus.powLimit = uint256{"00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
-        consensus.nPowTargetTimespan = 14 * 24 * 60 * 60; // two weeks
-        consensus.nPowTargetSpacing = 10 * 60;
+        consensus.nPowTargetTimespan = 24 * 60 * 60;
+        consensus.nPowTargetSpacing = 60;
         consensus.fPowAllowMinDifficultyBlocks = true;
         consensus.enforce_BIP94 = true;
         consensus.fPowNoRetargeting = false;
@@ -346,6 +354,7 @@ public:
         consensus.BIP66Height = 1;
         consensus.CSVHeight = 1;
         consensus.SegwitHeight = 1;
+        consensus.nASERTActivationHeight = 0; // Set activation height
         consensus.nPowTargetTimespan = 14 * 24 * 60 * 60; // two weeks
         consensus.nPowTargetSpacing = 10 * 60;
         consensus.fPowAllowMinDifficultyBlocks = false;
@@ -427,6 +436,7 @@ public:
         consensus.MinBIP9WarningHeight = 0;
         consensus.nP2QRActivationHeight = 0;
         consensus.powLimit = uint256{"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+        consensus.nASERTActivationHeight = 0; // Set activation height
         consensus.nPowTargetTimespan = 24 * 60 * 60; // one day
         consensus.nPowTargetSpacing = 10 * 60;
         consensus.fPowAllowMinDifficultyBlocks = true;

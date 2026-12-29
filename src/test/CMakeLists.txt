@@ -76,6 +76,7 @@ add_executable(test_kvanta5
   prevector_tests.cpp
   raii_event_tests.cpp
   random_tests.cpp
+  randomx_tests.cpp
   rbf_tests.cpp
   rest_tests.cpp
   result_tests.cpp
@@ -147,6 +148,8 @@ target_link_libraries(test_kvanta5
   kvanta5_cli
   kvanta5_node
   kvanta5_consensus
+  kvanta5_randomx
+  kvanta5_randomx_pow
   minisketch
   secp256k1
   Boost::headers
